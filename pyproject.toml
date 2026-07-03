@@ -1,0 +1,18 @@
+[project]
+name = "serverless-sft-text2sql"
+version = "0.1.0"
+description = "Tutorial notebooks for serverless SFT of OpenPipe/Qwen3-14B-Instruct on ECharts styling data, using OpenPipe ART + W&B."
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "openpipe-art[serverless]>=0.4",
+    "wandb>=0.18",
+    "openai>=1.50",
+    "datasets>=3.0",
+    "python-dotenv>=1.0",
+    "ipykernel>=6.29",
+    "ipywidgets>=8.1",
+    "pandas>=2.0",
+    "weave>=0.52.43",
+    "nbformat>=5.10.4",
+]
