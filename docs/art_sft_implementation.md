@@ -448,6 +448,104 @@ elif event.type == "training_ended":
 
 ---
 
+## 9. Training metrics logging cadence
+
+Section 4 noted in passing that `TrainableModel.train_sft` "aggregates the per-batch metrics that the backend yields, then logs once at the end." That single line has larger consequences than it looks — it means an entire SFT run produces exactly **one** W&B log point for training metrics, not a per-batch loss curve. This section spells that out.
+
+### 9a. Backend yields per-batch metrics but doesn't log them
+
+`ServerlessBackend._train_sft` (`serverless/backend.py:520-531`) receives `gradient_step` events from the remote worker and yields a metrics dict per batch:
+
+```python
+if event.type == "gradient_step":
+    pbar.update(1)
+    pbar.set_postfix(event.data)                # only place per-step data surfaces
+    metrics = _canonicalize_upstream_metrics(
+        {k: float(v) for k, v in event.data.items()}
+    )
+    yield {
+        **metrics,
+        "data/step_num_trajectories": float(num_trajectories),
+        TRAIN_GRADIENT_STEPS_KEY: float(num_batches),
+    }                                            # backend.py:527
+```
+
+`pbar.set_postfix(event.data)` is the only per-step surface — that's where the "step 42/1875, loss=1.23" text on the tqdm bar comes from. There is no `run.log(...)` call inside the poll loop.
+
+### 9b. Client collects the whole run into a list, averages at the end
+
+`TrainableModel.train_sft` (`model.py:1223-1247`):
+
+```python
+# Train (backend yields metrics for each batch without logging)
+# Collect all metrics and aggregate them at the end (same as RL)
+training_metrics: list[dict[str, float]] = []
+trainer_started = time.monotonic()
+async for metrics in self.backend()._train_sft(...):
+    training_metrics.append(metrics)                     # append only, no log
+trainer_elapsed = time.monotonic() - trainer_started
+
+if training_metrics:
+    avg_metrics = average_metric_samples(training_metrics)   # ONE aggregation
+    avg_metrics["time/step_trainer_s"] = trainer_elapsed
+    step = await self.get_step()
+    await self.log(                                         # ONE log call
+        trajectories=None, split="train", metrics=avg_metrics, step=step
+    )
+```
+
+The inline comment on line 1224 (`# Train (backend yields metrics for each batch without logging)`) is the authoritative statement of intent. Per-batch values exist in `training_metrics[i]` but nothing ever emits them to W&B individually.
+
+### 9c. The single log sink
+
+`self.log(...)` → `_log_metrics(...)` (`model.py:631-683`) → `run.log(prefixed)`. That's the only training-metrics `run.log` call in the entire ART package (verifiable with `grep -rn "run.log" art/`; the only other matches are `run.log_artifact` for dataset JSONL and checkpoint uploads). So per SFT call: one wandb history row, containing `train/loss`, `train/learning_rate`, `train/grad_norm`, `time/step_trainer_s`, etc. — each averaged across all batches of the run.
+
+### 9d. Related bug: metrics may land in the wrong W&B entity
+
+`_get_wandb_run` (`model.py:587-603`) does not pass `entity=self.entity` when it lazily creates the run that receives that single log call. If the user's default W&B entity differs from `model.entity`, the metrics point ends up in a different entity's copy of the project — while the artifact-upload run (which *does* pass `entity=model.entity`, `backend.py:450`) correctly writes to `model.entity`. Users see "no metrics" on the run page they expect. See [`bug_fixes.md`](./bug_fixes.md) for the full trace and workaround (`os.environ["WANDB_ENTITY"] = WANDB_ENTITY`, applied in `01_sft_training.ipynb` cell `c9903d13`).
+
+### 9e. Workaround for a real loss curve: segment the call
+
+`train_sft_from_file` accepts `initial_step` and `final_step` kwargs (`utils/sft.py:342-452`). Splitting one long run into N segments produces N aggregated log points instead of 1 — because each call goes through the "yield → collect → aggregate → log once" cycle independently:
+
+```python
+import math
+
+segments = 10
+total_batches = math.ceil(row_count * epochs / batch_size)
+step_size = total_batches // segments
+for i in range(segments):
+    await train_sft_from_file(
+        model=model,
+        file_path=str(train_path),
+        epochs=epochs, batch_size=batch_size,
+        peak_lr=peak_lr, schedule_type="linear", warmup_ratio=0.1,
+        initial_step=i * step_size,
+        final_step=(i + 1) * step_size if i < segments - 1 else None,
+        verbose=True,
+    )
+```
+
+The LR schedule inside `train_sft_from_file` is still computed *globally* (`sft.py:416`, `total_steps=total_batches`) and then sliced (`sft.py:422`, `full_schedule[initial_step:final_step]`), so warmup and decay behave the same as a single run.
+
+### 9f. Is segmented training mathematically equivalent to one long call?
+
+Close, but not strictly.
+
+| Property | Preserved across segments? | Why |
+|---|---|---|
+| LR schedule (warmup + decay) | Yes | Schedule computed globally on `total_batches`, then sliced (`sft.py:416, 422`) |
+| Data ordering / shuffle | Yes | `iterate_file` (`sft.py:275`) uses `random.Random(seed + epoch)`, which is deterministic; skipping via `initial_skip` advances rng state identically to a single run |
+| Model weights across segments | Yes (assumed) | Same `model.id`; the training service is expected to resume from the latest checkpoint |
+| **Optimizer state (Adam momentum / variance)** | **Unknown — likely no** | Standard LoRA checkpoints save adapter weights only, not optimizer state. If the training service re-inits the optimizer between calls, segment 2 starts with fresh `m=0, v=0` — Adam's second-moment estimate has to "re-warm" |
+| Batch-level loss curve in W&B | No | You get N segment averages, not per-batch |
+| Wall-clock time | No | N × job-startup overhead added |
+| Bookkeeping (W&B artifacts) | No | N `-sft-data-<uuid>` dataset artifacts uploaded (`backend.py:456`), one per segment |
+
+Practical rule of thumb: 5-10 segments is safe for observability (any Adam-reset transient is small relative to per-segment step counts). 100+ segments stacks the resets and you're no longer approximating a single run. To verify empirically, run the same config at N=1 and N=5 with fixed seed — if final eval accuracy is within noise, you're fine.
+
+---
+
 ## Call graph
 
 **Serverless (this notebook):**

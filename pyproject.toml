@@ -15,4 +15,17 @@ dependencies = [
     "pandas>=2.0",
     "weave>=0.52.43",
     "nbformat>=5.10.4",
+    # Local MPS inference for the multilingual tutorial (notebooks/multilingual/02_inference.ipynb).
+    # bf16 on MPS via transformers + PEFT; no bitsandbytes / no Unsloth (both CUDA-only).
+    # transformers pinned <5: transformers 5.x added a required `layer_idx` arg to
+    # `_preprocess_mask_arguments`, which peft 0.19 still monkey-patches with the old signature.
+    # Result on transformers 5.x: `TypeError: _patched_preprocess_mask_arguments() missing 1
+    # required positional argument: 'layer_idx'` on any model.generate() call.
+    "transformers>=4.44,<5",
+    "peft>=0.13",
+    "accelerate>=1.0",
+    "torch>=2.4",
+    # Deterministic language classifier for the multilingual inference verifier.
+    # Pure Python, no runtime model download, no C-compile pain on ARM64.
+    "lingua-language-detector>=2.0",
 ]

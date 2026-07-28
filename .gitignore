@@ -7,6 +7,8 @@ wheels/
 *.egg-info
 .DS_Store
 
+.claude 
+
 # Virtual environments
 .venv
 
@@ -25,3 +27,6 @@ artifacts/
 
 # Cross-notebook handoff
 #last_artifact.txt
+
+docs/bug_fixes.md
+docs/notebook_survey.md
